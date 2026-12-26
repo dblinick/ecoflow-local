@@ -9,13 +9,13 @@ DEFAULT_ALLOWED_IPS = ""
 CONF_ENABLE_EXTRA_BATTERY = "enable_extra_battery"
 DEFAULT_ENABLE_EXTRA_BATTERY = True
 
-# EcoFlow /ota/module/inform module addresses (verified on DELTA 2 payloads)
-OTA_MODULE_PD = 1
-OTA_MODULE_BMS = 2
-OTA_MODULE_INV = 3
-OTA_MODULE_BMS_SLAVE = 4
+# EcoFlow /ota/module/inform module addresses (verified on DELTA 2 R331FAB59GCW1044)
+OTA_MODULE_PD = 2
+OTA_MODULE_BMS = 3
+OTA_MODULE_INV = 4
 OTA_MODULE_MPPT = 5
-OTA_MODULE_WIFI = 7
+OTA_MODULE_BMS_SLAVE = 6
+OTA_MODULE_WIFI = 53
 
 SIGNAL_NEW_DEVICE = f"{DOMAIN}_new_device"
 SIGNAL_DEVICE_UPDATE = f"{DOMAIN}_device_update"
