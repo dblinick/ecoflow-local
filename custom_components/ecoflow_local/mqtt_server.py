@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime
+import ipaddress
 import logging
 import ssl
 from pathlib import Path
@@ -19,6 +20,40 @@ _LOGGER = logging.getLogger(__name__)
 MAX_PACKET_SIZE = 1024 * 1024  # 1 MiB safety cap
 DEFAULT_IDLE_TIMEOUT = 180.0
 CONNECT_TIMEOUT = 15.0
+DEFAULT_PUBACK_TIMEOUT = 2.0
+DEFAULT_PUBLISH_RETRIES = 1
+
+IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def parse_allowed_networks(raw: str | None) -> tuple[IPNetwork, ...]:
+    """Parse a comma-separated list of IP addresses or CIDRs into network objects."""
+    if not raw or not raw.strip():
+        return ()
+    networks: list[IPNetwork] = []
+    for token in raw.split(","):
+        item = token.strip()
+        if not item:
+            continue
+        networks.append(ipaddress.ip_network(item, strict=False))
+    return tuple(networks)
+
+
+def _is_peer_allowed(peer: object, allowed_networks: tuple[IPNetwork, ...]) -> bool:
+    """Return True when allowed_networks is empty or peer's IP matches an entry."""
+    if not allowed_networks:
+        return True
+    if not isinstance(peer, tuple) or not peer:
+        return False
+    raw_host = str(peer[0])
+    try:
+        addr = ipaddress.ip_address(raw_host)
+    except ValueError:
+        return False
+    # Handle IPv4-mapped IPv6 addresses (e.g. ::ffff:192.168.20.227) cleanly.
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return any(addr in net for net in allowed_networks)
 
 
 def ensure_self_signed_cert(cert_dir: Path) -> tuple[Path, Path]:
@@ -30,7 +65,9 @@ def ensure_self_signed_cert(cert_dir: Path) -> tuple[Path, Path]:
         return cert_path, key_path
 
     key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-    subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "*.ecoflow.com")])
+    subject = issuer = x509.Name(
+        [x509.NameAttribute(NameOID.COMMON_NAME, "*.ecoflow.com")]
+    )
     now = datetime.datetime.now(datetime.timezone.utc)
     cert = (
         x509.CertificateBuilder()
@@ -57,7 +94,9 @@ def ensure_self_signed_cert(cert_dir: Path) -> tuple[Path, Path]:
         )
     )
     cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
-    _LOGGER.info("Generated self-signed TLS certificate for *.ecoflow.com in %s", cert_dir)
+    _LOGGER.info(
+        "Generated self-signed TLS certificate for *.ecoflow.com in %s", cert_dir
+    )
     return cert_path, key_path
 
 
@@ -140,6 +179,7 @@ class _ClientSession:
         self.writer = writer
         self.write_lock = asyncio.Lock()
         self._pkt_id = 1
+        self._pending_pubacks: dict[int, asyncio.Future[None]] = {}
 
     def next_pkt_id(self) -> int:
         pid = self._pkt_id
@@ -151,16 +191,39 @@ class _ClientSession:
             self.writer.write(data)
             await self.writer.drain()
 
-    async def send_publish(self, topic: str, payload: bytes, qos: int = 0) -> None:
-        flags = (qos & 0x03) << 1
+    def resolve_puback(self, pkt_id: int) -> None:
+        """Mark an outbound QoS 1 publish as acknowledged."""
+        fut = self._pending_pubacks.pop(pkt_id, None)
+        if fut is not None and not fut.done():
+            fut.set_result(None)
+
+    def cancel_pending_pubacks(self) -> None:
+        """Cancel all awaiting PUBACK futures when a session closes."""
+        for fut in self._pending_pubacks.values():
+            if not fut.done():
+                fut.cancel()
+        self._pending_pubacks.clear()
+
+    async def send_publish(
+        self,
+        topic: str,
+        payload: bytes,
+        qos: int = 0,
+        pkt_id: int | None = None,
+        dup: bool = False,
+    ) -> int | None:
+        flags = ((qos & 0x03) << 1) | (0x08 if dup else 0x00)
         body = bytearray(_encode_utf8(topic))
+        assigned_id: int | None = None
         if qos > 0:
-            body.extend(self.next_pkt_id().to_bytes(2, "big"))
+            assigned_id = pkt_id if pkt_id is not None else self.next_pkt_id()
+            body.extend(assigned_id.to_bytes(2, "big"))
         if self.protocol_version >= 5:
             body.append(0)  # properties length = 0
         body.extend(payload)
         pkt = bytes([0x30 | flags]) + _encode_varint(len(body)) + bytes(body)
         await self.write_packet(pkt)
+        return assigned_id
 
 
 class EcoFlowMqttServer:
@@ -175,6 +238,9 @@ class EcoFlowMqttServer:
         on_message: Callable[[str, str, bytes], None],
         on_connect: Callable[[str], None] | None = None,
         on_disconnect: Callable[[str], None] | None = None,
+        allowed_networks: tuple[IPNetwork, ...] = (),
+        puback_timeout: float = DEFAULT_PUBACK_TIMEOUT,
+        publish_retries: int = DEFAULT_PUBLISH_RETRIES,
     ) -> None:
         self._host = host
         self._port = port
@@ -183,6 +249,9 @@ class EcoFlowMqttServer:
         self._on_message = on_message
         self._on_connect = on_connect
         self._on_disconnect = on_disconnect
+        self._allowed_networks = allowed_networks
+        self._puback_timeout = puback_timeout
+        self._publish_retries = max(0, publish_retries)
         self._server: asyncio.AbstractServer | None = None
         self._sessions: dict[str, _ClientSession] = {}
         self._tasks: set[asyncio.Task[None]] = set()
@@ -195,19 +264,27 @@ class EcoFlowMqttServer:
         return self._port
 
     async def start(self) -> None:
-        ssl_ctx = await asyncio.to_thread(_build_ssl_context, self._cert_path, self._key_path)
+        ssl_ctx = await asyncio.to_thread(
+            _build_ssl_context, self._cert_path, self._key_path
+        )
         self._server = await asyncio.start_server(
             self._handle_client,
             host=self._host,
             port=self._port,
             ssl=ssl_ctx,
         )
-        _LOGGER.info("EcoFlow Local MQTT TLS server listening on %s:%d", self._host, self.port)
+        _LOGGER.info(
+            "EcoFlow Local MQTT TLS server listening on %s:%d (allowlist=%s)",
+            self._host,
+            self.port,
+            ", ".join(str(n) for n in self._allowed_networks) or "any",
+        )
 
     async def stop(self) -> None:
         if self._server is not None:
             self._server.close()
         for session in list(self._sessions.values()):
+            session.cancel_pending_pubacks()
             session.writer.close()
         self._sessions.clear()
         for task in list(self._tasks):
@@ -222,19 +299,91 @@ class EcoFlowMqttServer:
     def is_connected(self, client_id: str) -> bool:
         return client_id in self._sessions
 
-    async def publish(self, client_id: str, topic: str, payload: bytes, qos: int = 1) -> bool:
+    def disconnect(self, client_id: str) -> bool:
+        """Close the active socket for a client so the EcoFlow unit reconnects."""
+        session = self._sessions.get(client_id)
+        if session is None:
+            return False
+        session.cancel_pending_pubacks()
+        session.writer.close()
+        return True
+
+    async def publish(
+        self,
+        client_id: str,
+        topic: str,
+        payload: bytes,
+        qos: int = 1,
+        wait_for_puback: bool = False,
+    ) -> bool:
+        """Publish a message to a connected client.
+
+        When wait_for_puback=True and qos==1, waits for the client's PUBACK and
+        retries up to publish_retries times with the DUP flag set.
+        """
         session = self._sessions.get(client_id)
         if session is None:
             _LOGGER.warning("Cannot publish to %s: device not connected", client_id)
             return False
-        try:
-            await session.send_publish(topic, payload, qos=qos)
-            return True
-        except (ConnectionResetError, BrokenPipeError, ssl.SSLError, OSError) as err:
-            _LOGGER.warning("Failed publishing to %s: %s", client_id, err)
-            return False
 
-    def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if qos == 0 or not wait_for_puback:
+            try:
+                await session.send_publish(topic, payload, qos=qos)
+                return True
+            except (
+                ConnectionResetError,
+                BrokenPipeError,
+                ssl.SSLError,
+                OSError,
+            ) as err:
+                _LOGGER.warning("Failed publishing to %s: %s", client_id, err)
+                return False
+
+        pkt_id = session.next_pkt_id()
+        loop = asyncio.get_running_loop()
+        for attempt in range(self._publish_retries + 1):
+            fut: asyncio.Future[None] = loop.create_future()
+            session._pending_pubacks[pkt_id] = fut
+            try:
+                await session.send_publish(
+                    topic, payload, qos=1, pkt_id=pkt_id, dup=(attempt > 0)
+                )
+                await asyncio.wait_for(fut, timeout=self._puback_timeout)
+                return True
+            except asyncio.TimeoutError:
+                session._pending_pubacks.pop(pkt_id, None)
+                if attempt < self._publish_retries:
+                    _LOGGER.debug(
+                        "No PUBACK from %s for pkt_id=%d; retrying (%d/%d)",
+                        client_id,
+                        pkt_id,
+                        attempt + 1,
+                        self._publish_retries,
+                    )
+                    continue
+                _LOGGER.warning(
+                    "Timed out waiting for PUBACK from %s (pkt_id=%d)",
+                    client_id,
+                    pkt_id,
+                )
+                return False
+            except (
+                ConnectionResetError,
+                BrokenPipeError,
+                ssl.SSLError,
+                OSError,
+            ) as err:
+                session._pending_pubacks.pop(pkt_id, None)
+                _LOGGER.warning("Failed publishing to %s: %s", client_id, err)
+                return False
+            except asyncio.CancelledError:
+                session._pending_pubacks.pop(pkt_id, None)
+                return False
+        return False
+
+    def _handle_client(
+        self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
         task = asyncio.create_task(self._client_loop(reader, writer))
         self._tasks.add(task)
         task.add_done_callback(self._tasks.discard)
@@ -243,6 +392,12 @@ class EcoFlowMqttServer:
         self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter
     ) -> None:
         peer = writer.get_extra_info("peername")
+        if not _is_peer_allowed(peer, self._allowed_networks):
+            _LOGGER.warning(
+                "Rejected EcoFlow MQTT connection from disallowed IP %s", peer
+            )
+            writer.close()
+            return
         session: _ClientSession | None = None
         try:
             while True:
@@ -251,16 +406,24 @@ class EcoFlowMqttServer:
                     if (session and session.keepalive > 0)
                     else (DEFAULT_IDLE_TIMEOUT if session else CONNECT_TIMEOUT)
                 )
-                first = await asyncio.wait_for(reader.readexactly(1), timeout=read_timeout)
+                first = await asyncio.wait_for(
+                    reader.readexactly(1), timeout=read_timeout
+                )
                 hdr = first[0]
                 pkt_type = hdr >> 4
                 flags = hdr & 0x0F
                 rem_len = await _read_varint(reader, timeout=CONNECT_TIMEOUT)
                 if rem_len > MAX_PACKET_SIZE:
-                    _LOGGER.warning("Dropping oversized MQTT packet (%d bytes) from %s", rem_len, peer)
+                    _LOGGER.warning(
+                        "Dropping oversized MQTT packet (%d bytes) from %s",
+                        rem_len,
+                        peer,
+                    )
                     break
                 body = (
-                    await asyncio.wait_for(reader.readexactly(rem_len), timeout=CONNECT_TIMEOUT)
+                    await asyncio.wait_for(
+                        reader.readexactly(rem_len), timeout=CONNECT_TIMEOUT
+                    )
                     if rem_len > 0
                     else b""
                 )
@@ -305,9 +468,7 @@ class EcoFlowMqttServer:
                     )
                     if proto_ver >= 5:
                         props = (
-                            b"\x12" + _encode_utf8(client_id)
-                            if assigned_cid
-                            else b""
+                            b"\x12" + _encode_utf8(client_id) if assigned_cid else b""
                         )
                         connack_body = b"\x00\x00" + _encode_varint(len(props)) + props
                         await session.write_packet(
@@ -320,7 +481,9 @@ class EcoFlowMqttServer:
                     continue
 
                 if session is None:
-                    _LOGGER.warning("MQTT packet type %d before CONNECT from %s", pkt_type, peer)
+                    _LOGGER.warning(
+                        "MQTT packet type %d before CONNECT from %s", pkt_type, peer
+                    )
                     break
 
                 if pkt_type == 3:  # PUBLISH
@@ -339,11 +502,15 @@ class EcoFlowMqttServer:
                         idx += props_len
                     payload = body[idx:]
                     if qos == 1 and pkt_id is not None:
-                        await session.write_packet(b"\x40\x02" + pkt_id.to_bytes(2, "big"))
+                        await session.write_packet(
+                            b"\x40\x02" + pkt_id.to_bytes(2, "big")
+                        )
                     self._on_message(session.client_id, topic, payload)
 
                 elif pkt_type == 4:  # PUBACK
-                    pass
+                    if len(body) >= 2:
+                        ack_id = int.from_bytes(body[0:2], "big")
+                        session.resolve_puback(ack_id)
 
                 elif pkt_type == 8:  # SUBSCRIBE
                     if len(body) < 2:
@@ -420,6 +587,8 @@ class EcoFlowMqttServer:
         except Exception:
             _LOGGER.exception("Error in EcoFlow MQTT client loop (%s)", peer)
         finally:
+            if session is not None:
+                session.cancel_pending_pubacks()
             writer.close()
             if session is not None and self._sessions.get(session.client_id) is session:
                 del self._sessions[session.client_id]

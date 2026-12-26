@@ -4,6 +4,18 @@ DOMAIN = "ecoflow_local"
 
 CONF_PORT = "port"
 DEFAULT_PORT = 18883
+CONF_ALLOWED_IPS = "allowed_ips"
+DEFAULT_ALLOWED_IPS = ""
+CONF_ENABLE_EXTRA_BATTERY = "enable_extra_battery"
+DEFAULT_ENABLE_EXTRA_BATTERY = True
+
+# EcoFlow /ota/module/inform module addresses (verified on DELTA 2 payloads)
+OTA_MODULE_PD = 1
+OTA_MODULE_BMS = 2
+OTA_MODULE_INV = 3
+OTA_MODULE_BMS_SLAVE = 4
+OTA_MODULE_MPPT = 5
+OTA_MODULE_WIFI = 7
 
 SIGNAL_NEW_DEVICE = f"{DOMAIN}_new_device"
 SIGNAL_DEVICE_UPDATE = f"{DOMAIN}_device_update"

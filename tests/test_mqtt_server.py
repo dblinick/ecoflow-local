@@ -11,9 +11,17 @@ from pathlib import Path
 import pytest
 
 # Allow importing mqtt_server directly without requiring Home Assistant installed
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "custom_components" / "ecoflow_local"))
+sys.path.insert(
+    0, str(Path(__file__).resolve().parents[1] / "custom_components" / "ecoflow_local")
+)
 
-from mqtt_server import EcoFlowMqttServer, _encode_utf8, _encode_varint, ensure_self_signed_cert
+from mqtt_server import (
+    EcoFlowMqttServer,
+    _encode_utf8,
+    _encode_varint,
+    ensure_self_signed_cert,
+    parse_allowed_networks,
+)
 
 
 def _build_connect_v5(client_id: str) -> bytes:
@@ -84,7 +92,10 @@ def test_mqtt_v5_end_to_end(tmp_path: Path) -> None:
             client_ssl.verify_mode = ssl.CERT_NONE
 
             reader, writer = await asyncio.open_connection(
-                "127.0.0.1", server.port, ssl=client_ssl, server_hostname="mqtt-e.ecoflow.com"
+                "127.0.0.1",
+                server.port,
+                ssl=client_ssl,
+                server_hostname="mqtt-e.ecoflow.com",
             )
 
             # 1. CONNECT v5 -> CONNACK v5
@@ -96,14 +107,20 @@ def test_mqtt_v5_end_to_end(tmp_path: Path) -> None:
             assert server.is_connected("R331TEST0001")
 
             # 2. SUBSCRIBE -> SUBACK
-            writer.write(_build_subscribe_v5(1, "/sys/80/R331TEST0001/thing/property/set", 0))
+            writer.write(
+                _build_subscribe_v5(1, "/sys/80/R331TEST0001/thing/property/set", 0)
+            )
             await writer.drain()
             suback = await asyncio.wait_for(reader.readexactly(6), timeout=3)
             assert suback == b"\x90\x04\x00\x01\x00\x00"
 
             # 3. Client PUBLISH -> server callback
-            telemetry = json.dumps({"typeCode": "pdStatus", "params": {"soc": 85}}).encode()
-            writer.write(_build_publish_v5("/sys/80/R331TEST0001/thing/property/post", telemetry))
+            telemetry = json.dumps(
+                {"typeCode": "pdStatus", "params": {"soc": 85}}
+            ).encode()
+            writer.write(
+                _build_publish_v5("/sys/80/R331TEST0001/thing/property/post", telemetry)
+            )
             await writer.drain()
             await asyncio.sleep(0.05)
             assert len(received) == 1
@@ -118,8 +135,12 @@ def test_mqtt_v5_end_to_end(tmp_path: Path) -> None:
             assert pingresp == b"\xd0\x00"
 
             # 5. Server -> Client PUBLISH (SET command)
-            cmd = json.dumps({"id": 42, "operateType": "lcdCfg", "params": {"delayOff": 60}}).encode()
-            ok = await server.publish("R331TEST0001", "/sys/80/R331TEST0001/thing/property/set", cmd, qos=1)
+            cmd = json.dumps(
+                {"id": 42, "operateType": "lcdCfg", "params": {"delayOff": 60}}
+            ).encode()
+            ok = await server.publish(
+                "R331TEST0001", "/sys/80/R331TEST0001/thing/property/set", cmd, qos=1
+            )
             assert ok is True
             hdr = await asyncio.wait_for(reader.readexactly(1), timeout=3)
             assert (hdr[0] >> 4) == 3  # PUBLISH
@@ -199,5 +220,112 @@ def test_stop_does_not_deadlock_with_active_client(tmp_path: Path) -> None:
         # Keep client open and verify server.stop() finishes promptly without deadlock
         await asyncio.wait_for(server.stop(), timeout=3)
         writer.close()
+
+    asyncio.run(_run())
+
+
+def test_parse_allowed_networks() -> None:
+    assert parse_allowed_networks("") == ()
+    assert parse_allowed_networks("  ") == ()
+    nets = parse_allowed_networks("192.168.20.227, 192.168.20.0/24")
+    assert len(nets) == 2
+    assert str(nets[0]) == "192.168.20.227/32"
+    assert str(nets[1]) == "192.168.20.0/24"
+    with pytest.raises(ValueError):
+        parse_allowed_networks("not-an-ip")
+
+
+def test_allowed_ips_rejects_disallowed_peer(tmp_path: Path) -> None:
+    async def _run() -> None:
+        cert_path, key_path = ensure_self_signed_cert(tmp_path / "certs")
+        connected: list[str] = []
+        server = EcoFlowMqttServer(
+            host="127.0.0.1",
+            port=0,
+            cert_path=cert_path,
+            key_path=key_path,
+            on_message=lambda *_: None,
+            on_connect=lambda cid: connected.append(cid),
+            allowed_networks=parse_allowed_networks("10.99.99.99"),
+        )
+        await server.start()
+        try:
+            client_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            client_ssl.check_hostname = False
+            client_ssl.verify_mode = ssl.CERT_NONE
+            reader, writer = await asyncio.open_connection(
+                "127.0.0.1", server.port, ssl=client_ssl
+            )
+            writer.write(_build_connect_v5("R331BLOCKED"))
+            await writer.drain()
+            data = await asyncio.wait_for(reader.read(16), timeout=3)
+            assert data == b""
+            assert connected == []
+            writer.close()
+        finally:
+            await server.stop()
+
+    asyncio.run(_run())
+
+
+def test_publish_waits_for_puback_and_retries(tmp_path: Path) -> None:
+    async def _run() -> None:
+        cert_path, key_path = ensure_self_signed_cert(tmp_path / "certs")
+        server = EcoFlowMqttServer(
+            host="127.0.0.1",
+            port=0,
+            cert_path=cert_path,
+            key_path=key_path,
+            on_message=lambda *_: None,
+            puback_timeout=0.15,
+            publish_retries=1,
+        )
+        await server.start()
+        try:
+            client_ssl = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            client_ssl.check_hostname = False
+            client_ssl.verify_mode = ssl.CERT_NONE
+            reader, writer = await asyncio.open_connection(
+                "127.0.0.1", server.port, ssl=client_ssl
+            )
+            writer.write(_build_connect_v5("R331ACK"))
+            await writer.drain()
+            await asyncio.wait_for(reader.readexactly(5), timeout=3)
+
+            async def _read_publish() -> tuple[int, int]:
+                hdr = (await asyncio.wait_for(reader.readexactly(1), timeout=3))[0]
+                rem_len = (await asyncio.wait_for(reader.readexactly(1), timeout=3))[0]
+                body = await asyncio.wait_for(reader.readexactly(rem_len), timeout=3)
+                tlen = int.from_bytes(body[0:2], "big")
+                pkt_id = int.from_bytes(body[2 + tlen : 4 + tlen], "big")
+                return hdr, pkt_id
+
+            pub_task = asyncio.create_task(
+                server.publish(
+                    "R331ACK",
+                    "/sys/80/R331ACK/thing/property/set",
+                    b'{"id":1}',
+                    qos=1,
+                    wait_for_puback=True,
+                )
+            )
+            # Drop the first PUBLISH without sending PUBACK to trigger DUP retry.
+            hdr1, pkt_id1 = await _read_publish()
+            assert (hdr1 & 0x08) == 0  # DUP not set on first attempt
+
+            hdr2, pkt_id2 = await _read_publish()
+            assert (hdr2 & 0x08) == 0x08  # DUP set on retry
+            assert pkt_id2 == pkt_id1
+
+            # Acknowledge retry and verify publish() succeeds.
+            writer.write(b"\x40\x02" + pkt_id2.to_bytes(2, "big"))
+            await writer.drain()
+            assert await asyncio.wait_for(pub_task, timeout=2) is True
+
+            # Disconnect helper closes the session cleanly.
+            assert server.disconnect("R331ACK") is True
+            writer.close()
+        finally:
+            await server.stop()
 
     asyncio.run(_run())

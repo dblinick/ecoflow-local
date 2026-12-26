@@ -5,12 +5,32 @@
         "title": "EcoFlow Local",
         "description": "Start an embedded local MQTT TLS broker for EcoFlow devices. Redirect port 8883 from your EcoFlow device on your router to this Home Assistant host on the port configured below.",
         "data": {
-          "port": "Local MQTT TLS port"
+          "port": "Local MQTT TLS port",
+          "allowed_ips": "Allowed client IPs or CIDRs (optional, comma-separated)",
+          "enable_extra_battery": "Enable Extra Battery (Slave BMS) sensors by default"
         }
       }
     },
+    "error": {
+      "invalid_allowed_ips": "Enter comma-separated IP addresses or CIDR ranges (for example: 192.168.20.227, 192.168.20.0/24)."
+    },
     "abort": {
       "already_configured": "EcoFlow Local is already configured on this port."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "EcoFlow Local Options",
+        "description": "Update source-IP filtering and Extra Battery defaults. Saving reloads the local MQTT server.",
+        "data": {
+          "allowed_ips": "Allowed client IPs or CIDRs (optional, comma-separated)",
+          "enable_extra_battery": "Enable Extra Battery (Slave BMS) sensors by default"
+        }
+      }
+    },
+    "error": {
+      "invalid_allowed_ips": "Enter comma-separated IP addresses or CIDR ranges (for example: 192.168.20.227, 192.168.20.0/24)."
     }
   }
 }

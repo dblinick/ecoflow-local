@@ -6,6 +6,7 @@ import json
 import logging
 import random
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -13,14 +14,34 @@ from typing import Any
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 
-from .const import DOMAIN, SIGNAL_DEVICE_UPDATE, SIGNAL_NEW_DEVICE, TYPECODE_PREFIX
-from .mqtt_server import EcoFlowMqttServer, ensure_self_signed_cert
+from .const import (
+    DOMAIN,
+    OTA_MODULE_BMS,
+    OTA_MODULE_BMS_SLAVE,
+    OTA_MODULE_INV,
+    OTA_MODULE_MPPT,
+    OTA_MODULE_PD,
+    OTA_MODULE_WIFI,
+    SIGNAL_DEVICE_UPDATE,
+    SIGNAL_NEW_DEVICE,
+    TYPECODE_PREFIX,
+)
+from .mqtt_server import EcoFlowMqttServer, IPNetwork, ensure_self_signed_cert
 
 _LOGGER = logging.getLogger(__name__)
 
 _RE_POST = re.compile(r"^/sys/([^/]+)/([^/]+)/thing/property/post$")
 _RE_REPLY = re.compile(r"^/sys/([^/]+)/([^/]+)/thing/property/(set_reply|get_reply)$")
 _RE_OTA = re.compile(r"^/ota/module/inform/([^/]+)/([^/]+)$")
+
+_OTA_ADDR_KEYS: dict[int, str] = {
+    OTA_MODULE_PD: "fw.pd",
+    OTA_MODULE_BMS: "fw.bms",
+    OTA_MODULE_INV: "fw.inv",
+    OTA_MODULE_BMS_SLAVE: "fw.bms_slave",
+    OTA_MODULE_MPPT: "fw.mppt",
+    OTA_MODULE_WIFI: "fw.wifi",
+}
 
 
 @dataclass
@@ -32,6 +53,8 @@ class EcoFlowDeviceState:
     client_id: str = ""
     data: dict[str, Any] = field(default_factory=dict)
     sw_version: str = ""
+    fw_modules: dict[int, str] = field(default_factory=dict)
+    last_seen: float = 0.0
     connected: bool = True
     discovered: bool = False
 
@@ -51,10 +74,19 @@ class EcoFlowDeviceState:
 class EcoFlowLocalCoordinator:
     """Coordinates the local MQTT TLS server and device states."""
 
-    def __init__(self, hass: HomeAssistant, entry_id: str, port: int) -> None:
+    def __init__(
+        self,
+        hass: HomeAssistant,
+        entry_id: str,
+        port: int,
+        allowed_networks: tuple[IPNetwork, ...] = (),
+        enable_extra_battery: bool = True,
+    ) -> None:
         self.hass = hass
         self.entry_id = entry_id
         self.port = port
+        self.allowed_networks = allowed_networks
+        self.enable_extra_battery = enable_extra_battery
         self.devices: dict[str, EcoFlowDeviceState] = {}
         self._client_to_sns: dict[str, set[str]] = {}
         self._msg_id = random.randint(100000, 900000)
@@ -73,6 +105,7 @@ class EcoFlowLocalCoordinator:
             on_message=self._handle_message,
             on_connect=self._handle_connect,
             on_disconnect=self._handle_disconnect,
+            allowed_networks=self.allowed_networks,
         )
         await self._server.start()
 
@@ -80,6 +113,14 @@ class EcoFlowLocalCoordinator:
         if self._server is not None:
             await self._server.stop()
             self._server = None
+
+    def disconnect_device(self, sn: str) -> bool:
+        """Drop the active MQTT session for a device so it reconnects."""
+        dev = self.devices.get(sn)
+        if dev is None or self._server is None:
+            return False
+        target_cid = dev.client_id or dev.sn
+        return self._server.disconnect(target_cid)
 
     def _handle_connect(self, client_id: str) -> None:
         sns = set(self._client_to_sns.get(client_id, ()))
@@ -89,6 +130,7 @@ class EcoFlowLocalCoordinator:
             dev = self.devices.get(sn)
             if dev is not None:
                 dev.connected = True
+                dev.last_seen = time.time()
                 async_dispatcher_send(self.hass, f"{SIGNAL_DEVICE_UPDATE}_{sn}")
 
     def _handle_disconnect(self, client_id: str) -> None:
@@ -125,16 +167,35 @@ class EcoFlowLocalCoordinator:
             ptype, sn = m_ota.groups()
             dev = self._ensure_device(ptype, sn)
             self._bind_client(dev, client_id)
+            dev.connected = True
+            dev.last_seen = time.time()
             mods = payload.get("params")
             if isinstance(mods, list):
                 for mod in mods:
-                    if isinstance(mod, dict) and mod.get("moduleAddr") == 2 and mod.get("moduleVersion"):
-                        dev.sw_version = str(mod["moduleVersion"])
+                    if not isinstance(mod, dict):
+                        continue
+                    addr = mod.get("moduleAddr")
+                    ver = mod.get("moduleVersion")
+                    if isinstance(addr, int) and ver:
+                        ver_str = str(ver)
+                        dev.fw_modules[addr] = ver_str
+                        key = _OTA_ADDR_KEYS.get(addr)
+                        if key:
+                            dev.data[key] = ver_str
+                        if addr == OTA_MODULE_BMS:
+                            dev.sw_version = ver_str
+            if dev.discovered:
+                async_dispatcher_send(self.hass, f"{SIGNAL_DEVICE_UPDATE}_{sn}")
             return
 
         m_reply = _RE_REPLY.match(topic)
         if m_reply:
-            _LOGGER.debug("EcoFlow %s for %s: %s", m_reply.group(3), m_reply.group(2), payload)
+            _LOGGER.debug(
+                "EcoFlow %s for %s: %s",
+                m_reply.group(3),
+                m_reply.group(2),
+                payload,
+            )
             return
 
         m_post = _RE_POST.match(topic)
@@ -148,6 +209,7 @@ class EcoFlowLocalCoordinator:
         dev = self._ensure_device(ptype, sn)
         self._bind_client(dev, client_id)
         dev.connected = True
+        dev.last_seen = time.time()
         tc = payload.get("typeCode")
         type_code = str(tc) if tc is not None else ""
         prefix = TYPECODE_PREFIX.get(type_code, type_code)
@@ -162,7 +224,12 @@ class EcoFlowLocalCoordinator:
     def _ensure_device(self, product_type: str, sn: str) -> EcoFlowDeviceState:
         dev = self.devices.get(sn)
         if dev is None:
-            dev = EcoFlowDeviceState(product_type=product_type, sn=sn, connected=True)
+            dev = EcoFlowDeviceState(
+                product_type=product_type,
+                sn=sn,
+                connected=True,
+                last_seen=time.time(),
+            )
             self.devices[sn] = dev
         return dev
 
@@ -180,5 +247,12 @@ class EcoFlowLocalCoordinator:
         topic = f"/sys/{dev.product_type}/{dev.sn}/thing/property/set"
         raw = json.dumps(full_cmd, separators=(",", ":")).encode("utf-8")
         target_cid = dev.client_id or dev.sn
-        _LOGGER.debug("Sending SET to %s (client_id=%s): %s", topic, target_cid, raw.decode("utf-8"))
-        return await self._server.publish(target_cid, topic, raw, qos=1)
+        _LOGGER.debug(
+            "Sending SET to %s (client_id=%s): %s",
+            topic,
+            target_cid,
+            raw.decode("utf-8"),
+        )
+        return await self._server.publish(
+            target_cid, topic, raw, qos=1, wait_for_puback=True
+        )
