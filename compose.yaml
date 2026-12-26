@@ -7,7 +7,12 @@ services:
     volumes:
       - ./certs:/mosquitto/certs
     ports:
-      - "18883:18883"
+      - "${EF_BIND_ADDR:-0.0.0.0}:${EF_TLS_PORT:-18883}:18883"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   ecoflow-bridge:
     container_name: ecoflow-bridge
@@ -21,3 +26,8 @@ services:
     environment:
       EF_MQTT_HOST: ecoflow-broker
       EF_MQTT_PORT: "1884"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"

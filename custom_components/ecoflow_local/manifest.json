@@ -3,10 +3,10 @@
   "name": "EcoFlow Local",
   "codeowners": ["@baldarn"],
   "config_flow": true,
-  "documentation": "https://github.com/Rinascimento-Digitale/ecoflow-local",
+  "documentation": "https://github.com/dblinick/ecoflow-local",
   "integration_type": "hub",
   "iot_class": "local_push",
-  "issue_tracker": "https://github.com/Rinascimento-Digitale/ecoflow-local/issues",
+  "issue_tracker": "https://github.com/dblinick/ecoflow-local/issues",
   "requirements": [],
-  "version": "0.1.2"
+  "version": "0.2.0"
 }
