@@ -34,6 +34,16 @@ _RE_POST = re.compile(r"^/sys/([^/]+)/([^/]+)/thing/property/post$")
 _RE_REPLY = re.compile(r"^/sys/([^/]+)/([^/]+)/thing/property/(set_reply|get_reply)$")
 _RE_OTA = re.compile(r"^/ota/module/inform/([^/]+)/([^/]+)$")
 
+# EcoFlow cloud/local quotaMap key normalization -> ecoflow_local short prefix
+_QUOTA_PREFIX_ALIASES: dict[str, str] = {
+    "bms_bmsStatus": "bms",
+    "bms_emsStatus": "ems",
+    "bms_slave": "bms_slave",
+    "pd": "pd",
+    "mppt": "mppt",
+    "inv": "inv",
+}
+
 _OTA_ADDR_KEYS: dict[int, str] = {
     OTA_MODULE_PD: "fw.pd",
     OTA_MODULE_BMS: "fw.bms",
@@ -170,6 +180,7 @@ class EcoFlowLocalCoordinator:
             dev.connected = True
             dev.last_seen = time.time()
             mods = payload.get("params")
+            _LOGGER.debug("EcoFlow OTA inform for %s: %s", sn, mods)
             if isinstance(mods, list):
                 for mod in mods:
                     if not isinstance(mod, dict):
@@ -190,12 +201,21 @@ class EcoFlowLocalCoordinator:
 
         m_reply = _RE_REPLY.match(topic)
         if m_reply:
-            _LOGGER.debug(
-                "EcoFlow %s for %s: %s",
-                m_reply.group(3),
-                m_reply.group(2),
-                payload,
-            )
+            ptype, sn, reply_kind = m_reply.groups()
+            _LOGGER.debug("EcoFlow %s for %s: %s", reply_kind, sn, payload)
+            if reply_kind == "get_reply":
+                dev = self._ensure_device(ptype, sn)
+                self._bind_client(dev, client_id)
+                dev.connected = True
+                dev.last_seen = time.time()
+                updated = self._ingest_get_reply(dev, payload)
+                if updated:
+                    if not dev.discovered:
+                        dev.discovered = True
+                        async_dispatcher_send(
+                            self.hass, f"{SIGNAL_NEW_DEVICE}_{self.entry_id}", sn
+                        )
+                    async_dispatcher_send(self.hass, f"{SIGNAL_DEVICE_UPDATE}_{sn}")
             return
 
         m_post = _RE_POST.match(topic)
@@ -219,7 +239,58 @@ class EcoFlowLocalCoordinator:
         if not dev.discovered:
             dev.discovered = True
             async_dispatcher_send(self.hass, f"{SIGNAL_NEW_DEVICE}_{self.entry_id}", sn)
+            # Request full snapshot so sparse/static fields (cycles, SOH, temps, extra battery)
+            # populate immediately instead of waiting for a change delta.
+            self.hass.async_create_task(self.async_request_latest_quotas(sn))
         async_dispatcher_send(self.hass, f"{SIGNAL_DEVICE_UPDATE}_{sn}")
+
+    def _ingest_get_reply(
+        self, dev: EcoFlowDeviceState, payload: dict[str, Any]
+    ) -> bool:
+        """Ingest a get_reply quotaMap (or params) snapshot into dev.data."""
+        data = payload.get("data")
+        quota_map = data.get("quotaMap") if isinstance(data, dict) else None
+        if isinstance(quota_map, dict):
+            for raw_key, val in quota_map.items():
+                if "." in raw_key:
+                    raw_prefix, field_name = raw_key.split(".", 1)
+                    norm_prefix = _QUOTA_PREFIX_ALIASES.get(raw_prefix, raw_prefix)
+                    dev.data[f"{norm_prefix}.{field_name}"] = val
+                else:
+                    dev.data[raw_key] = val
+            return True
+        params = payload.get("params")
+        if isinstance(params, dict):
+            tc = payload.get("typeCode")
+            type_code = str(tc) if tc is not None else ""
+            prefix = TYPECODE_PREFIX.get(type_code, type_code)
+            for k, v in params.items():
+                dev.data[f"{prefix}.{k}"] = v
+            return True
+        return False
+
+    async def async_request_latest_quotas(self, sn: str) -> bool:
+        """Send a latestQuotas get request to populate static and Extra Battery fields."""
+        dev = self.devices.get(sn)
+        if dev is None or self._server is None:
+            return False
+        self._msg_id += 1
+        req = {
+            "id": self._msg_id,
+            "version": "1.1",
+            "moduleType": 0,
+            "operateType": "latestQuotas",
+            "params": {},
+        }
+        topic = f"/sys/{dev.product_type}/{dev.sn}/thing/property/get"
+        raw = json.dumps(req, separators=(",", ":")).encode("utf-8")
+        target_cid = dev.client_id or dev.sn
+        _LOGGER.debug(
+            "Requesting latestQuotas from %s (client_id=%s)", topic, target_cid
+        )
+        return await self._server.publish(
+            target_cid, topic, raw, qos=1, wait_for_puback=False
+        )
 
     def _ensure_device(self, product_type: str, sn: str) -> EcoFlowDeviceState:
         dev = self.devices.get(sn)
